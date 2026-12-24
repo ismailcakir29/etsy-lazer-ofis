@@ -234,6 +234,68 @@ def find_inkscape_path() -> Optional[Path]:
     return None
 
 
+TAB1_RASTER_EXTS = {".png", ".jpg", ".jpeg", ".webp", ".bmp"}
+TAB2_RASTER_EXTS = {".png", ".jpg", ".jpeg", ".webp"}
+
+
+def validate_uploaded_file(
+    uploaded_file,
+    allowed_raster_exts: set[str],
+    allow_svg: bool = False,
+) -> tuple[bool, bool, str]:
+    """
+    Yüklenen dosyanın türünü Python içinde doğrular (Android Chrome uyumluluğu için
+    st.file_uploader'da type=[...] kullanılmaz).
+    Dönüş: (gecerli_mi, svg_mi, hata_mesaji)
+    """
+    if uploaded_file is None:
+        return False, False, ""
+
+    filename = getattr(uploaded_file, "name", "") or ""
+    ext = Path(filename).suffix.lower()
+    raw_bytes = uploaded_file.getvalue()
+
+    if not raw_bytes:
+        return False, False, "Yüklenen dosya boş görünüyor. Lütfen geçerli bir dosya seçin."
+
+    head_text = raw_bytes[:2048].decode("utf-8", errors="ignore").lstrip().lower()
+    looks_like_svg = "<svg" in head_text
+
+    if ext == ".svg" or (not ext and allow_svg and looks_like_svg):
+        if not allow_svg:
+            allowed_list = ", ".join(sorted(e.lstrip(".").upper() for e in allowed_raster_exts))
+            return (
+                False,
+                False,
+                f"Bu sekmede SVG desteklenmiyor; lütfen fotoğraf veya logo yükleyin ({allowed_list}). "
+                "Ham SVG işlemek için Sekme 1'i kullanabilirsiniz.",
+            )
+        try:
+            root = ET.fromstring(raw_bytes)
+            if local_tag_name(root.tag) != "svg":
+                return False, False, "Yüklenen SVG dosyası geçerli bir `<svg>` kök etiketi içermiyor."
+        except ET.ParseError:
+            return False, False, "Yüklenen SVG dosyası bozuk veya geçersiz XML biçiminde."
+        return True, True, ""
+
+    if ext in allowed_raster_exts or (not ext and not looks_like_svg):
+        try:
+            with Image.open(io.BytesIO(raw_bytes)) as test_img:
+                test_img.verify()
+        except Exception:
+            return False, False, f"'{filename}' geçerli bir görsel dosyası olarak okunamadı."
+        return True, False, ""
+
+    supported = sorted(e.lstrip(".").upper() for e in allowed_raster_exts)
+    if allow_svg:
+        supported = ["SVG", *supported]
+    return (
+        False,
+        False,
+        f"Desteklenmeyen dosya türü (`{ext or 'bilinmeyen'}`). Desteklenen formatlar: {', '.join(supported)}.",
+    )
+
+
 def sanitize_order_name(name: str) -> str:
     """Sipariş adını güvenli dosya/klasör adına dönüştürür."""
     cleaned = name.strip().translate(TURKISH_CHAR_MAP)
@@ -1254,14 +1316,18 @@ def main() -> None:
                 key="order_name_t1",
             )
             uploaded_bw = st.file_uploader(
-                "Siyah-Beyaz Çizim (PNG/JPG) veya Ham SVG Sürükle-Bırak Yapın",
-                type=["svg", "png", "jpg", "jpeg", "webp", "bmp"],
+                "Siyah-Beyaz Çizim (PNG, JPG, WEBP, BMP) veya Ham SVG Yükleyin",
+                help="Desteklenen dosya türleri: SVG, PNG, JPG, JPEG, WEBP, BMP",
                 key="uploader_bw",
             )
-            is_uploaded_svg = (
-                uploaded_bw is not None and Path(uploaded_bw.name).suffix.lower() == ".svg"
+            t1_valid, is_uploaded_svg, t1_err = validate_uploaded_file(
+                uploaded_bw,
+                allowed_raster_exts=TAB1_RASTER_EXTS,
+                allow_svg=True,
             )
-            if is_uploaded_svg:
+            if t1_err:
+                st.error(t1_err)
+            elif is_uploaded_svg:
                 st.info(
                     "Ham SVG algılandı: VTracer adımı atlanacak; doğrudan beyaz alan/kontür temizliği, "
                     "Inkscape Kaynak (Weld) ve 4 format paketleme uygulanacak."
@@ -1270,12 +1336,12 @@ def main() -> None:
                 "🚀 4 Formatı Hazırla ve ZIP Oluştur",
                 type="primary",
                 width="stretch",
-                disabled=(uploaded_bw is None),
+                disabled=(not t1_valid),
                 key="btn_run_t1",
             )
 
         with col_t1_right:
-            if uploaded_bw is not None:
+            if uploaded_bw is not None and t1_valid:
                 st.markdown("#### Yüklenen Dosya")
                 if is_uploaded_svg:
                     try:
@@ -1286,7 +1352,7 @@ def main() -> None:
                 else:
                     st.image(uploaded_bw, width="stretch")
 
-        if run_t1 and uploaded_bw is not None:
+        if run_t1 and uploaded_bw is not None and t1_valid:
             effective_name = order_name_t1.strip() or Path(uploaded_bw.name).stem
             try:
                 if is_uploaded_svg:
@@ -1342,10 +1408,17 @@ def main() -> None:
                 key="order_name_t2",
             )
             uploaded_photo = st.file_uploader(
-                "Müşteri Fotoğrafı veya Logosu Yükleyin",
-                type=["png", "jpg", "jpeg", "webp"],
+                "Müşteri Fotoğrafı veya Logosu Yükleyin (PNG, JPG, WEBP)",
+                help="Desteklenen dosya türleri: PNG, JPG, JPEG, WEBP",
                 key="uploader_photo",
             )
+            t2_valid, _, t2_err = validate_uploaded_file(
+                uploaded_photo,
+                allowed_raster_exts=TAB2_RASTER_EXTS,
+                allow_svg=False,
+            )
+            if t2_err:
+                st.error(t2_err)
             extra_note = st.text_input(
                 "İsteğe Bağlı Çizim Notu",
                 placeholder="Örn: Sadece kafa silueti olsun, arka plan tamamen temizlensin",
@@ -1355,16 +1428,16 @@ def main() -> None:
                 "✨ 2 Lazer Kesim Çizimi Üret",
                 type="primary",
                 width="stretch",
-                disabled=(uploaded_photo is None or not api_key.strip()),
+                disabled=(not t2_valid or not api_key.strip()),
                 key="btn_gen_t2",
             )
 
         with col_t2_right:
-            if uploaded_photo is not None:
+            if uploaded_photo is not None and t2_valid:
                 st.markdown("#### Yüklenen Ham Fotoğraf / Logo")
                 st.image(uploaded_photo, width="stretch")
 
-        if generate_btn and uploaded_photo is not None and api_key.strip():
+        if generate_btn and uploaded_photo is not None and t2_valid and api_key.strip():
             try:
                 with st.spinner("Gemini ile 2 adet siyah-beyaz lazer kesim çizimi üretiliyor... (20-40 sn sürebilir)"):
                     src_img = Image.open(uploaded_photo)
