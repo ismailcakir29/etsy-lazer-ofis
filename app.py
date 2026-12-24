@@ -1,5 +1,6 @@
 import hmac
 import io
+import math
 import os
 import re
 import shutil
@@ -11,10 +12,20 @@ from pathlib import Path
 from typing import Optional
 import xml.etree.ElementTree as ET
 
+import ezdxf
 import streamlit as st
 import vtracer
 from dotenv import load_dotenv, set_key
 from PIL import Image, ImageOps
+from svgpathtools import Line as SvgLine
+from svgpathtools import parse_path as parse_svg_path
+
+try:
+    import pillow_heif
+
+    pillow_heif.register_heif_opener()
+except Exception:
+    pass
 
 # ==============================================================================
 # Sabitler ve Proje Yolları
@@ -97,6 +108,7 @@ class PackageResult:
     zip_bytes: bytes
     clean_stats: CleanStats
     dxf_red_entities: int = 0
+    dxf_engine: str = "Inkscape CLI"
     jpg_bytes: bytes = b""
     file_sizes: dict[str, int] = field(default_factory=dict)
     saved_to_disk: bool = True
@@ -234,66 +246,80 @@ def find_inkscape_path() -> Optional[Path]:
     return None
 
 
-TAB1_RASTER_EXTS = {".png", ".jpg", ".jpeg", ".webp", ".bmp"}
-TAB2_RASTER_EXTS = {".png", ".jpg", ".jpeg", ".webp"}
+def convert_uploaded_bytes_to_clean_png(raw_bytes: bytes) -> bytes:
+    """
+    Yüklenen herhangi bir görsel formatını (.png, .jpg, .jfif, .webp, .avif, .heic, .heif,
+    .bmp veya uzantısız dosyalar) uzantıya takılmadan açar, EXIF yönünü düzeltir ve
+    temiz PNG baytlarına dönüştürür.
+    """
+    with Image.open(io.BytesIO(raw_bytes)) as opened:
+        # Animasyonlu WEBP/GIF gelirse ilk kareyi kullan
+        if getattr(opened, "is_animated", False):
+            opened.seek(0)
+        normalized = ImageOps.exif_transpose(opened)
+        if normalized.mode in ("RGBA", "LA") or (
+            normalized.mode == "P" and "transparency" in normalized.info
+        ):
+            normalized = normalized.convert("RGBA")
+        else:
+            normalized = normalized.convert("RGB")
+        png_buffer = io.BytesIO()
+        normalized.save(png_buffer, format="PNG")
+        return png_buffer.getvalue()
 
 
 def validate_uploaded_file(
     uploaded_file,
-    allowed_raster_exts: set[str],
     allow_svg: bool = False,
-) -> tuple[bool, bool, str]:
+) -> tuple[bool, bool, str, Optional[bytes]]:
     """
-    Yüklenen dosyanın türünü Python içinde doğrular (Android Chrome uyumluluğu için
-    st.file_uploader'da type=[...] kullanılmaz).
-    Dönüş: (gecerli_mi, svg_mi, hata_mesaji)
+    Yüklenen dosyanın türünü uzantıya takılmadan Python içinde doğrular (Android Chrome
+    ve Gemini'den indirilen .webp/.avif/.heic/.jfif/uzantısız dosyalarla tam uyumludur).
+    Görsel dosyaları işlem ve önizleme öncesi otomatik olarak temiz PNG baytlarına çevrilir.
+    Dönüş: (gecerli_mi, svg_mi, hata_mesaji, temiz_png_bytes)
     """
     if uploaded_file is None:
-        return False, False, ""
+        return False, False, "", None
 
     filename = getattr(uploaded_file, "name", "") or ""
     ext = Path(filename).suffix.lower()
     raw_bytes = uploaded_file.getvalue()
 
     if not raw_bytes:
-        return False, False, "Yüklenen dosya boş görünüyor. Lütfen geçerli bir dosya seçin."
+        return False, False, "Yüklenen dosya boş görünüyor. Lütfen geçerli bir dosya seçin.", None
 
     head_text = raw_bytes[:2048].decode("utf-8", errors="ignore").lstrip().lower()
     looks_like_svg = "<svg" in head_text
 
-    if ext == ".svg" or (not ext and allow_svg and looks_like_svg):
+    if ext == ".svg" or looks_like_svg:
         if not allow_svg:
-            allowed_list = ", ".join(sorted(e.lstrip(".").upper() for e in allowed_raster_exts))
             return (
                 False,
                 False,
-                f"Bu sekmede SVG desteklenmiyor; lütfen fotoğraf veya logo yükleyin ({allowed_list}). "
-                "Ham SVG işlemek için Sekme 1'i kullanabilirsiniz.",
+                "Bu sekmede SVG yerine fotoğraf veya logo görseli yüklemeniz gerekir "
+                "(PNG, JPG, WEBP, AVIF, HEIC vb.). Ham SVG işlemek için Sekme 1'i kullanabilirsiniz.",
+                None,
             )
         try:
             root = ET.fromstring(raw_bytes)
             if local_tag_name(root.tag) != "svg":
-                return False, False, "Yüklenen SVG dosyası geçerli bir `<svg>` kök etiketi içermiyor."
+                return False, False, "Yüklenen SVG dosyası geçerli bir `<svg>` kök etiketi içermiyor.", None
         except ET.ParseError:
-            return False, False, "Yüklenen SVG dosyası bozuk veya geçersiz XML biçiminde."
-        return True, True, ""
+            return False, False, "Yüklenen SVG dosyası bozuk veya geçersiz XML biçiminde.", None
+        return True, True, "", None
 
-    if ext in allowed_raster_exts or (not ext and not looks_like_svg):
-        try:
-            with Image.open(io.BytesIO(raw_bytes)) as test_img:
-                test_img.verify()
-        except Exception:
-            return False, False, f"'{filename}' geçerli bir görsel dosyası olarak okunamadı."
-        return True, False, ""
-
-    supported = sorted(e.lstrip(".").upper() for e in allowed_raster_exts)
-    if allow_svg:
-        supported = ["SVG", *supported]
-    return (
-        False,
-        False,
-        f"Desteklenmeyen dosya türü (`{ext or 'bilinmeyen'}`). Desteklenen formatlar: {', '.join(supported)}.",
-    )
+    # Uzantıya bakmadan Pillow + pillow-heif ile açılabilen tüm görselleri kabul et ve temiz PNG'ye çevir
+    try:
+        clean_png_bytes = convert_uploaded_bytes_to_clean_png(raw_bytes)
+        return True, False, "", clean_png_bytes
+    except Exception:
+        hint = "SVG veya herhangi bir görsel (PNG, JPG, JFIF, WEBP, AVIF, HEIC, BMP)" if allow_svg else "herhangi bir görsel (PNG, JPG, JFIF, WEBP, AVIF, HEIC, BMP)"
+        return (
+            False,
+            False,
+            f"'{filename or 'Dosya'}' açılamadı. Lütfen geçerli bir {hint} yükleyin.",
+            None,
+        )
 
 
 def sanitize_order_name(name: str) -> str:
@@ -820,6 +846,167 @@ def set_dxf_color_red(dxf_path: Path) -> int:
     return colored_entities
 
 
+def _parse_svg_length_mm(raw_val: Optional[str]) -> Optional[float]:
+    """SVG width/height değerini milimetreye çevirir (96 DPI standart CSS piksel)."""
+    if not raw_val:
+        return None
+    m = re.fullmatch(r"\s*([0-9.]+)\s*([a-z%]*)\s*", raw_val.lower())
+    if not m:
+        return None
+    num = float(m.group(1))
+    unit = m.group(2)
+    if unit == "mm":
+        return num
+    if unit == "cm":
+        return num * 10.0
+    if unit == "in":
+        return num * 25.4
+    if unit == "pt":
+        return num * (25.4 / 72.0)
+    if unit == "pc":
+        return num * (25.4 / 6.0)
+    if unit in ("", "px"):
+        return num * (25.4 / 96.0)
+    return None
+
+
+def convert_svg_to_dxf_python(
+    svg_path: Path,
+    dxf_path: Path,
+    dxf_red_lines: bool = False,
+) -> int:
+    """
+    Saf Python (svgpathtools + ezdxf) ile temizlenmiş SVG yollarını pürüzsüz kapalı
+    LWPOLYLINE nesneleri olarak DXF formatına çevirir.
+    Inkscape DXF eklentisinin çalışmadığı Linux/bulut sunucularında kalıcı yedek motor olarak kullanılır.
+    Kırmızı DXF seçiliyse tüm kesim yolları AutoCAD Color Index 1 (RGB 255,0,0) atanır.
+    Dönüş: Oluşturulan LWPOLYLINE sayısı.
+    """
+    tree = ET.parse(svg_path)
+    root = tree.getroot()
+
+    # viewBox ve fiziksel mm ölçeğini belirle
+    vb_min_x = 0.0
+    vb_min_y = 0.0
+    vb_w: Optional[float] = None
+    vb_h: Optional[float] = None
+
+    raw_vb = root.attrib.get("viewBox", "").strip()
+    if raw_vb:
+        parts = [float(p) for p in re.split(r"[\s,]+", raw_vb) if p]
+        if len(parts) == 4 and parts[2] > 0 and parts[3] > 0:
+            vb_min_x, vb_min_y, vb_w, vb_h = parts
+
+    width_mm = _parse_svg_length_mm(root.attrib.get("width"))
+    height_mm = _parse_svg_length_mm(root.attrib.get("height"))
+
+    parsed_paths = []
+    for el in root.iter():
+        if local_tag_name(el.tag) == "path":
+            d_attr = el.attrib.get("d", "").strip()
+            if d_attr:
+                parsed_paths.append(parse_svg_path(d_attr))
+
+    if not parsed_paths:
+        raise RuntimeError("SVG içinde DXF'ye aktarılacak <path> verisi bulunamadı.")
+
+    # viewBox yoksa sınır kutusundan (bbox) hesapla
+    if vb_w is None or vb_h is None:
+        xs_min, xs_max, ys_min, ys_max = [], [], [], []
+        for p in parsed_paths:
+            if len(p) > 0:
+                xmin, xmax, ymin, ymax = p.bbox()
+                xs_min.append(xmin)
+                xs_max.append(xmax)
+                ys_min.append(ymin)
+                ys_max.append(ymax)
+        if not xs_min:
+            raise RuntimeError("SVG yolları boş olduğu için DXF üretilemedi.")
+        vb_min_x = min(xs_min)
+        vb_min_y = min(ys_min)
+        vb_w = max(max(xs_max) - vb_min_x, 1.0)
+        vb_h = max(max(ys_max) - vb_min_y, 1.0)
+
+    if width_mm is not None and height_mm is not None:
+        scale_x = width_mm / vb_w
+        scale_y = height_mm / vb_h
+    elif width_mm is not None:
+        scale_x = scale_y = width_mm / vb_w
+    elif height_mm is not None:
+        scale_x = scale_y = height_mm / vb_h
+    else:
+        scale_x = scale_y = 25.4 / 96.0
+
+    # Eğri örnekleme hassasiyeti (pürüzsüz lazer kesim eğrileri için uyarlamalı adım)
+    diag = math.hypot(vb_w, vb_h)
+    target_step = max(diag / 450.0, 0.35)
+
+    doc = ezdxf.new("R2010")
+    doc.header["$INSUNITS"] = 4  # Milimetre (mm)
+    aci_color = 1 if dxf_red_lines else 7
+    layer_name = "CUT" if dxf_red_lines else "Layer 1"
+    if layer_name not in doc.layers:
+        doc.layers.add(layer_name, color=aci_color)
+    else:
+        doc.layers.get(layer_name).color = aci_color
+
+    msp = doc.modelspace()
+    dxf_attribs = {"layer": layer_name, "color": aci_color}
+
+    def to_dxf_xy(pt: complex) -> tuple[float, float]:
+        x = (pt.real - vb_min_x) * scale_x
+        # SVG Y aşağı artar; DXF/CAD Y yukarı artar
+        y = (vb_h - (pt.imag - vb_min_y)) * scale_y
+        return (round(x, 6), round(y, 6))
+
+    entity_count = 0
+    for svg_path_obj in parsed_paths:
+        if len(svg_path_obj) == 0:
+            continue
+        for subpath in svg_path_obj.continuous_subpaths():
+            if len(subpath) == 0:
+                continue
+
+            pts: list[tuple[float, float]] = [to_dxf_xy(subpath[0].start)]
+            for seg in subpath:
+                if isinstance(seg, SvgLine):
+                    end_xy = to_dxf_xy(seg.end)
+                    if math.hypot(end_xy[0] - pts[-1][0], end_xy[1] - pts[-1][1]) > 1e-5:
+                        pts.append(end_xy)
+                else:
+                    try:
+                        seg_len = seg.length(error=1e-3)
+                    except Exception:
+                        seg_len = abs(seg.end - seg.start)
+                    steps = max(8, min(64, int(math.ceil(seg_len / target_step))))
+                    for step_idx in range(1, steps + 1):
+                        t = step_idx / float(steps)
+                        xy = to_dxf_xy(seg.point(t))
+                        if math.hypot(xy[0] - pts[-1][0], xy[1] - pts[-1][1]) > 1e-5:
+                            pts.append(xy)
+
+            if len(pts) < 2:
+                continue
+
+            is_closed = bool(subpath.isclosed()) or (
+                math.hypot(pts[0][0] - pts[-1][0], pts[0][1] - pts[-1][1]) < 1e-3
+            )
+            if is_closed and len(pts) > 2 and math.hypot(pts[0][0] - pts[-1][0], pts[0][1] - pts[-1][1]) < 1e-4:
+                pts.pop()
+
+            if len(pts) < 2:
+                continue
+
+            msp.add_lwpolyline(pts, close=is_closed, dxfattribs=dxf_attribs)
+            entity_count += 1
+
+    if entity_count == 0:
+        raise RuntimeError("Python DXF dönüştürücü hiç geçerli kesim yolu üretemedi.")
+
+    doc.saveas(str(dxf_path))
+    return entity_count
+
+
 def export_svg_to_four_formats_and_zip(
     raw_svg_path: Path,
     order_name: str,
@@ -851,21 +1038,45 @@ def export_svg_to_four_formats_and_zip(
                 "Temizleme sonrası siyah kesim yolu kalmadı. Lütfen siyah-beyaz kontrastı yüksek bir çizim veya geçerli bir SVG yükleyin."
             )
 
-        # 2) Inkscape CLI ile lazer kesime uyumlu DXF üret
-        run_inkscape_command(
-            inkscape_exe,
-            [
-                str(svg_path),
-                "--export-type=dxf",
-                f"--export-filename={dxf_path}",
-            ],
-        )
-        if not dxf_path.is_file() or dxf_path.stat().st_size == 0:
-            raise RuntimeError("Inkscape DXF dosyası oluşturulamadı veya boş çıktı verdi.")
-
+        # 2) Lazer kesime uyumlu DXF üret:
+        #    Önce Inkscape CLI dene; hata verirse veya boş/geçersiz DXF çıkarsa otomatik
+        #    saf Python (svgpathtools + ezdxf) motoruna düş.
+        dxf_engine = "Inkscape CLI"
         dxf_red_entities = 0
-        if dxf_red_lines:
-            dxf_red_entities = set_dxf_color_red(dxf_path)
+        inkscape_dxf_ok = False
+
+        try:
+            run_inkscape_command(
+                inkscape_exe,
+                [
+                    str(svg_path),
+                    "--export-type=dxf",
+                    f"--export-filename={dxf_path}",
+                ],
+            )
+            if dxf_path.is_file() and dxf_path.stat().st_size > 0:
+                dxf_check = dxf_path.read_text(encoding="utf-8", errors="ignore")
+                if "ENTITIES" in dxf_check and "EOF" in dxf_check:
+                    inkscape_dxf_ok = True
+        except Exception:
+            inkscape_dxf_ok = False
+
+        if inkscape_dxf_ok:
+            if dxf_red_lines:
+                dxf_red_entities = set_dxf_color_red(dxf_path)
+        else:
+            dxf_path.unlink(missing_ok=True)
+            py_entity_count = convert_svg_to_dxf_python(
+                svg_path=svg_path,
+                dxf_path=dxf_path,
+                dxf_red_lines=dxf_red_lines,
+            )
+            dxf_engine = "Python (svgpathtools + ezdxf)"
+            if dxf_red_lines:
+                dxf_red_entities = py_entity_count
+
+        if not dxf_path.is_file() or dxf_path.stat().st_size == 0:
+            raise RuntimeError("DXF dosyası oluşturulamadı veya boş çıktı verdi.")
 
         # 3) Inkscape CLI ile 300 DPI şeffaf arka planlı PNG üret
         run_inkscape_command(
@@ -920,6 +1131,7 @@ def export_svg_to_four_formats_and_zip(
             zip_bytes=zip_bytes,
             clean_stats=clean_stats,
             dxf_red_entities=dxf_red_entities,
+            dxf_engine=dxf_engine,
             jpg_bytes=jpg_bytes,
             file_sizes=file_sizes,
             saved_to_disk=persist_zip,
@@ -1139,7 +1351,8 @@ def render_package_result(result: PackageResult, download_key: str) -> None:
         st.info(
             f"SVG Temizlik & Kaynak (Weld) Raporu: **{result.clean_stats.paths_before_weld}** yol birleştirilerek "
             f"tek katmanlı **{result.clean_stats.kept_paths}** birleşik siyah kesim yoluna (`<path>`) dönüştürüldü "
-            f"(**{result.clean_stats.final_group_count}** grup kaldı, **{result.clean_stats.removed_white}** beyaz/beyaza yakın arka plan temizlendi){dxf_color_note}."
+            f"(**{result.clean_stats.final_group_count}** grup kaldı, **{result.clean_stats.removed_white}** beyaz/beyaza yakın arka plan temizlendi) "
+            f"| DXF Motoru: **{result.dxf_engine}**{dxf_color_note}."
         )
         st.download_button(
             label="📦 ZIP İndir (SVG + DXF + PNG + JPG)",
@@ -1316,13 +1529,12 @@ def main() -> None:
                 key="order_name_t1",
             )
             uploaded_bw = st.file_uploader(
-                "Siyah-Beyaz Çizim (PNG, JPG, WEBP, BMP) veya Ham SVG Yükleyin",
-                help="Desteklenen dosya türleri: SVG, PNG, JPG, JPEG, WEBP, BMP",
+                "Siyah-Beyaz Çizim (PNG, JPG, WEBP, AVIF, HEIC, JFIF...) veya Ham SVG Yükleyin",
+                help="SVG veya herhangi bir görsel formatını (uzantısız Gemini indirmeleri dahil) yükleyebilirsiniz.",
                 key="uploader_bw",
             )
-            t1_valid, is_uploaded_svg, t1_err = validate_uploaded_file(
+            t1_valid, is_uploaded_svg, t1_err, t1_clean_png_bytes = validate_uploaded_file(
                 uploaded_bw,
-                allowed_raster_exts=TAB1_RASTER_EXTS,
                 allow_svg=True,
             )
             if t1_err:
@@ -1349,8 +1561,8 @@ def main() -> None:
                         st.image(svg_preview_text, width="stretch")
                     except Exception:
                         st.caption(f"SVG dosyası yüklendi: `{uploaded_bw.name}`")
-                else:
-                    st.image(uploaded_bw, width="stretch")
+                elif t1_clean_png_bytes:
+                    st.image(t1_clean_png_bytes, width="stretch")
 
         if run_t1 and uploaded_bw is not None and t1_valid:
             effective_name = order_name_t1.strip() or Path(uploaded_bw.name).stem
@@ -1365,7 +1577,7 @@ def main() -> None:
                         )
                 else:
                     with st.spinner("Vektörizasyon, SVG temizleme, Kaynak (Weld) ve 4 format paketleme yapılıyor..."):
-                        img = Image.open(uploaded_bw)
+                        img = Image.open(io.BytesIO(t1_clean_png_bytes))
                         result_t1 = export_four_formats_and_zip(
                             input_image=img,
                             order_name=effective_name,
@@ -1408,13 +1620,12 @@ def main() -> None:
                 key="order_name_t2",
             )
             uploaded_photo = st.file_uploader(
-                "Müşteri Fotoğrafı veya Logosu Yükleyin (PNG, JPG, WEBP)",
-                help="Desteklenen dosya türleri: PNG, JPG, JPEG, WEBP",
+                "Müşteri Fotoğrafı veya Logosu Yükleyin (PNG, JPG, WEBP, AVIF, HEIC, JFIF...)",
+                help="Telefon veya Gemini'den indirilen tüm görsel formatlarını (uzantısız dosyalar dahil) yükleyebilirsiniz.",
                 key="uploader_photo",
             )
-            t2_valid, _, t2_err = validate_uploaded_file(
+            t2_valid, _, t2_err, t2_clean_png_bytes = validate_uploaded_file(
                 uploaded_photo,
-                allowed_raster_exts=TAB2_RASTER_EXTS,
                 allow_svg=False,
             )
             if t2_err:
@@ -1433,14 +1644,14 @@ def main() -> None:
             )
 
         with col_t2_right:
-            if uploaded_photo is not None and t2_valid:
+            if uploaded_photo is not None and t2_valid and t2_clean_png_bytes:
                 st.markdown("#### Yüklenen Ham Fotoğraf / Logo")
-                st.image(uploaded_photo, width="stretch")
+                st.image(t2_clean_png_bytes, width="stretch")
 
-        if generate_btn and uploaded_photo is not None and t2_valid and api_key.strip():
+        if generate_btn and uploaded_photo is not None and t2_valid and t2_clean_png_bytes and api_key.strip():
             try:
                 with st.spinner("Gemini ile 2 adet siyah-beyaz lazer kesim çizimi üretiliyor... (20-40 sn sürebilir)"):
-                    src_img = Image.open(uploaded_photo)
+                    src_img = Image.open(io.BytesIO(t2_clean_png_bytes))
                     alternatives = generate_laser_drawings_with_gemini(
                         api_key=api_key,
                         source_image=src_img,
